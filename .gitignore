@@ -1,0 +1,51 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+
+# Test and coverage output
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.tox/
+.nox/
+
+# Type checker and lint caches
+.mypy_cache/
+.pyre/
+.ruff_cache/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+
+# Environment and local configuration
+.env
+.env.*
+!.env.example
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+tunnels.json
+
+# WorkBuddy 本地工作记录
+.workbuddy/
