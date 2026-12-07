@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""定时抓取 cpolar 隧道列表 -> 写入文件 -> 上报 Jenkins 隧道 URL。
+"""定时抓取 cpolar 全部隧道 -> 写文件 -> 批量上报到 tunnel-api Worker。
 
-单文件、独立运行，只依赖 requests 和 beautifulsoup4；不再硬编码账号密码。
+上报规则：
+  * 所有在线隧道都上报，不再只筛含 jenkins 的那条；
+  * KV key = 隧道名去首尾空白、空白折叠为下划线、转全大写（example_tunnel -> EXAMPLE_TUNNEL）；
+  * KV value = 隧道域名，例如 https://tunnel.example.com；
+  * 同名隧道若有 http / https 两个变体，主 key 选 https，并额外写
+    <NAME>_HTTP / <NAME>_HTTPS，方便按协议精确转发；
+  * 每次上报带 expiration_ttl = 同步间隔（KV 最小 60 秒，不足会按 60 上报并告警）。
+
+单文件、独立运行，只依赖 requests 和 beautifulsoup4；不硬编码账号密码。
 
 用法：
-    # 凭据仅从命令行参数或环境变量读取（命令行优先）
     export CPOLAR_USERNAME='your-username'
     export CPOLAR_PASSWORD='your-password'
+    export UPDATE_API_BASE_URL='https://<your-worker>'
     export UPDATE_TUNNEL_TOKEN='<与 Worker secret 相同>'
-    # 或用 --username / --password 传入；未配置凭据会直接报错退出
 
-    python jenkins_tunnel_sync.py                 # 每 60 秒同步一次
-    python jenkins_tunnel_sync.py --once          # 只跑一轮（调试用）
-    python jenkins_tunnel_sync.py --interval 300  # 每 5 分钟同步一次
+    python tunnel_sync.py                 # 每 60 秒同步一次
+    python tunnel_sync.py --once          # 只跑一轮（调试用）
+    python tunnel_sync.py --interval 300  # 每 5 分钟同步一次，KV TTL 也是 300 秒
 
-需要修改的其他配置集中在下面「配置区」。
+凭据仅从命令行参数或环境变量读取，命令行优先。
 """
 
 import argparse
@@ -24,6 +31,7 @@ import os
 import re
 import sys
 import time
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -39,33 +47,57 @@ from bs4 import BeautifulSoup
 # cpolar 官网地址，登录 / 状态页都从它派生
 CPOLAR_BASE_URL = "https://dashboard.cpolar.com"
 
-# 上报接口地址；也可用 --update-base-url 在运行时覆盖
-UPDATE_API_BASE_URL = "https://cf-worker-tunnel.lawwaikit.workers.dev"
-UPDATE_TUNNEL_PATH = "/update-tunnel"
-
-# POST 参数：tunnel_name 固定，tunnel_url 取隧道名含 jenkins 的那条隧道的 URL
-TUNNEL_NAME_PARAM = "JENKINS_TUNNEL"
-TUNNEL_KEYWORD = "jenkins"  # 隧道名包含该关键字（忽略大小写），必须唯一
+# 上报接口地址：从环境变量 / .env 读取；也可用 --update-base-url 覆盖。
+# 未配置时只抓取、跳过上报并在日志里告警。
+UPDATE_API_BASE_URL = os.getenv("UPDATE_API_BASE_URL", "").strip()
+UPDATE_TUNNELS_PATH = "/update-tunnels"
 
 # 每轮抓取到的全部隧道写入此文件（默认放在脚本同目录）
 OUTPUT_FILE = Path(__file__).resolve().parent / "tunnels.json"
 
 DEFAULT_INTERVAL = 60  # 同步间隔（秒）
 
+# Cloudflare KV 的 expirationTtl 下限
+KV_MIN_TTL = 60
+
 # ---------------------------------------------------------------------------
 
-logger = logging.getLogger("jenkins-tunnel-sync")
+logger = logging.getLogger("tunnel-sync")
 
 # cpolar 状态页上的隧道可能是 tcp://、http://、https:// 等任意 scheme，
 # 不能只认 tcp://（实际页面常见的是 HTTP/HTTPS 隧道）。
 TUNNEL_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://\S+$")
 
-# 同一条隧道会同时列出 http / https（甚至 tcp）两个变体，按此优先级选一个
+# 同名多变体时选主 key 的协议优先级：https > http > tcp > 其他
 SCHEME_PRIORITY = {"https": 0, "http": 1, "tcp": 2}
 
 
 class SyncError(Exception):
     """本脚本的可预期错误。"""
+
+
+# ---------------------------------------------------------------------------
+# 隧道名规范化（必须与 Worker 的 normalizeTunnelName 保持一致）
+# ---------------------------------------------------------------------------
+
+
+def normalize_tunnel_name(raw: str) -> str:
+    """去首尾空白、把中间空白折叠为下划线、转全大写。"""
+    return re.sub(r"\s+", "_", raw.strip()).upper()
+
+
+def effective_ttl(interval: int, ttl_override: Optional[int]) -> int:
+    """上报给 Worker 的 KV 过期时间；KV 不接受小于 60 秒的值。"""
+    ttl = interval if ttl_override is None else ttl_override
+    if ttl < KV_MIN_TTL:
+        logger.warning(
+            "INTERVAL/TTL=%ss 小于 Cloudflare KV 下限 %ss，按 %ss 上报",
+            ttl,
+            KV_MIN_TTL,
+            KV_MIN_TTL,
+        )
+        return KV_MIN_TTL
+    return ttl
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +191,7 @@ def is_logged_in(session: requests.Session, status_url: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 隧道抓取：与 tunnel.py 中 _parse_tcp_tunnels 的逻辑一致
+# 隧道抓取
 # ---------------------------------------------------------------------------
 
 
@@ -176,7 +208,7 @@ def save_debug_html(html: str, path: Path) -> None:
 def fetch_tunnels(
     session: requests.Session, base_url: str, dump_html: Optional[Path] = None
 ) -> List[Dict[str, Any]]:
-    """抓取状态页上的全部隧道（tcp/http/https 等）。"""
+    """抓取状态页上的全部隧道（tcp/http/https 等），附带规范化 key 和协议。"""
     status_url = f"{base_url.rstrip('/')}/status"
     try:
         response = session.get(status_url, timeout=10)
@@ -197,13 +229,16 @@ def fetch_tunnels(
             cells = row.find_all(["td", "th"])
             if len(cells) < 2 or cells[0].name != "td":
                 continue  # 表头行
+            name = cells[0].get_text(strip=True)
             url = cells[1].get_text(strip=True)
-            if not TUNNEL_URL_RE.match(url):
+            if not name or not TUNNEL_URL_RE.match(url):
                 continue  # 不是隧道 URL
             local_addr = cells[3].get_text(strip=True) if len(cells) >= 5 else ""
             tunnels.append(
                 {
-                    "name": cells[0].get_text(strip=True),
+                    "name": name,
+                    "key": normalize_tunnel_name(name),
+                    "scheme": urlparse(url).scheme.lower(),
                     "url": url,
                     "local_address": local_addr,
                 }
@@ -215,7 +250,7 @@ def fetch_tunnels(
             Path.home()
             / ".cpolar_connect"
             / "logs"
-            / f"jenkins_sync_status_{datetime.now():%Y%m%d-%H%M%S}.html"
+            / f"tunnel_sync_status_{datetime.now():%Y%m%d-%H%M%S}.html"
         )
         save_debug_html(response.text, debug_file)
         raise SyncError(
@@ -241,78 +276,96 @@ def write_tunnels(tunnels: List[Dict[str, Any]], output_file: Path) -> None:
     logger.info("已写入 %d 条隧道到 %s", len(tunnels), output_file)
 
 
-def _tunnel_host(url: str) -> str:
-    """同一条隧道的 http/https 变体主机名相同，用它来去重。"""
-    return (urlparse(url).hostname or url).lower()
+# ---------------------------------------------------------------------------
+# 构造 KV 上报条目
+# ---------------------------------------------------------------------------
 
 
-def find_jenkins_tunnel(tunnels: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """找出隧道名包含 jenkins 的隧道。
+def build_kv_entries(
+    tunnels: List[Dict[str, Any]],
+) -> List[Dict[str, str]]:
+    """把所有隧道转换成 {tunnel_name, tunnel_url} 列表。
 
-    cpolar 会把同一条隧道的 http / https 变体各列一行、名字相同；
-    按主机名归并后必须是唯一一条隧道，否则报错。
+    同名隧道（cpolar 会把 http / https 各列一行）合并成一个主 key：
+      - 主 key 选 https > http > tcp；
+      - http/https 两个变体都存在时，额外写 <KEY>_HTTP / <KEY>_HTTPS。
     """
-    matches = [
-        tunnel
-        for tunnel in tunnels
-        if TUNNEL_KEYWORD.lower() in tunnel["name"].lower()
-    ]
-    if not matches:
-        raise SyncError(
-            f"没有找到名称包含 {TUNNEL_KEYWORD!r} 的隧道；"
-            f"当前隧道: {[t['name'] for t in tunnels]}"
-        )
+    groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for tunnel in tunnels:
+        groups[tunnel["key"]].append(tunnel)
 
-    groups: Dict[str, List[Dict[str, Any]]] = {}
-    for tunnel in matches:
-        groups.setdefault(_tunnel_host(tunnel["url"]), []).append(tunnel)
-    if len(groups) > 1:
-        raise SyncError(
-            f"找到 {len(matches)} 条名称包含 {TUNNEL_KEYWORD!r} 的隧道，"
-            f"且分属不同地址，不唯一: {[t['url'] for t in matches]}"
-        )
+    entries: List[Dict[str, str]] = []
+    for key, items in sorted(groups.items()):
+        # 完全相同的 URL 可能是页面重复行，先按 URL 去重（也避免 KV 429）
+        by_url: Dict[str, Dict[str, Any]] = {}
+        for item in items:
+            by_url.setdefault(item["url"], item)
+        variants = list(by_url.values())
 
-    variants = next(iter(groups.values()))
-    # 同一地址的多个协议变体：优先 https，其次 http，最后 tcp
-    chosen = sorted(
-        variants,
-        key=lambda t: (
-            SCHEME_PRIORITY.get(urlparse(t["url"]).scheme.lower(), 99),
-            t["url"],
-        ),
-    )[0]
-    if len(variants) > 1:
+        if len(variants) == 1:
+            entries.append({"tunnel_name": key, "tunnel_url": variants[0]["url"]})
+            continue
+
+        # 同名多地址：每个协议保留一个（URL 字典序最小者），主 key 按协议优先级选
+        by_scheme: Dict[str, str] = {}
+        for item in sorted(variants, key=lambda x: x["url"]):
+            scheme = item["scheme"]
+            if scheme in by_scheme:
+                logger.warning(
+                    "隧道 %s 的 %s 协议有多个地址，选用 %s（忽略 %s）",
+                    key,
+                    scheme,
+                    by_scheme[scheme],
+                    item["url"],
+                )
+            else:
+                by_scheme[scheme] = item["url"]
+
+        primary_scheme, primary_url = sorted(
+            by_scheme.items(),
+            key=lambda pair: (SCHEME_PRIORITY.get(pair[0], 99), pair[1]),
+        )[0]
+        entries.append({"tunnel_name": key, "tunnel_url": primary_url})
+
+        extras: List[str] = []
+        for scheme, url in by_scheme.items():
+            if scheme in ("http", "https") and url != primary_url:
+                variant_key = f"{key}_{scheme.upper()}"
+                entries.append({"tunnel_name": variant_key, "tunnel_url": url})
+                extras.append(f"{variant_key}={url}")
+
         logger.info(
-            "Jenkins 隧道有多个协议变体，选用 %s（其余: %s）",
-            chosen["url"],
-            [t["url"] for t in variants if t is not chosen],
+            "隧道 %s 有 %d 个协议变体，主 key 用 %s(%s)%s",
+            key,
+            len(variants),
+            primary_url,
+            primary_scheme,
+            f"，额外写入 {', '.join(extras)}" if extras else "",
         )
-    return chosen
+
+    return entries
 
 
 # ---------------------------------------------------------------------------
-# 上报 Jenkins 隧道地址
+# 上报全部隧道
 # ---------------------------------------------------------------------------
 
 
-def update_tunnel(
-    session: requests.Session, update_base_url: str, tunnel_url: str
+def update_tunnels(
+    session: requests.Session,
+    update_base_url: str,
+    entries: List[Dict[str, str]],
+    ttl: int,
 ) -> None:
-    """POST /update-tunnel。base_url 为空时只告警、跳过，方便先跑通抓取。"""
+    """POST /update-tunnels；base_url 为空时只告警、跳过，方便先跑通抓取。"""
     if not update_base_url.strip():
         logger.warning(
-            "UPDATE_API_BASE_URL 未配置，跳过上报（待填）: "
-            "tunnel_name=%s tunnel_url=%s",
-            TUNNEL_NAME_PARAM,
-            tunnel_url,
+            "UPDATE_API_BASE_URL 未配置，跳过上报（%d 条隧道待上报）", len(entries)
         )
         return
 
-    endpoint = f"{update_base_url.rstrip('/')}{UPDATE_TUNNEL_PATH}"
-    data = {
-        "tunnel_name": TUNNEL_NAME_PARAM,
-        "tunnel_url": tunnel_url,
-    }
+    endpoint = f"{update_base_url.rstrip('/')}{UPDATE_TUNNELS_PATH}"
+    data = {"tunnels": entries, "expiration_ttl": ttl}
     headers = {"Content-Type": "application/json"}
     # Worker 配置 UPDATE_TUNNEL_TOKEN secret 后必须带 Bearer；未配置时留空即可。
     token = os.getenv("UPDATE_TUNNEL_TOKEN", "").strip()
@@ -321,11 +374,22 @@ def update_tunnel(
     try:
         # Worker 使用 chanfana 的 contentJson，要求 application/json；
         # 用 data= 会发成 x-www-form-urlencoded，必然被校验成 400。
-        response = session.post(endpoint, json=data, headers=headers, timeout=10)
+        response = session.post(endpoint, json=data, headers=headers, timeout=15)
         response.raise_for_status()
     except requests.RequestException as exc:
-        raise SyncError(f"上报 {endpoint} 失败: {exc}") from exc
-    logger.info("上报成功: %s -> %s", TUNNEL_NAME_PARAM, tunnel_url)
+        detail = ""
+        upstream = getattr(exc, "response", None)
+        if upstream is not None:
+            detail = f"（HTTP {upstream.status_code}: {upstream.text[:300]}）"
+        raise SyncError(f"上报 {endpoint} 失败: {exc}{detail}") from exc
+
+    result = response.json()
+    logger.info(
+        "上报成功：%d 条隧道 -> %d 个 KV key，TTL=%ss",
+        len(entries),
+        result.get("count", len(entries)),
+        ttl,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -353,9 +417,10 @@ def run_once(
     password: str,
     output_file: Path,
     update_base_url: str,
+    ttl: int,
     dump_html: Optional[Path] = None,
 ) -> None:
-    """执行一轮：登录(如需要) -> 抓隧道 -> 写文件 -> 找 Jenkins -> 上报。"""
+    """执行一轮：登录(如需要) -> 抓全部隧道 -> 写文件 -> 批量上报。"""
     status_url = f"{base_url.rstrip('/')}/status"
     if not is_logged_in(session, status_url):
         login(session, base_url, username, password)
@@ -363,13 +428,13 @@ def run_once(
     tunnels = fetch_tunnels(session, base_url, dump_html)
     write_tunnels(tunnels, output_file)
 
-    jenkins_tunnel = find_jenkins_tunnel(tunnels)
+    entries = build_kv_entries(tunnels)
     logger.info(
-        "找到 Jenkins 隧道: name=%s url=%s",
-        jenkins_tunnel["name"],
-        jenkins_tunnel["url"],
+        "准备上报 %d 条：%s",
+        len(entries),
+        ", ".join(f"{e['tunnel_name']}={e['tunnel_url']}" for e in entries),
     )
-    update_tunnel(session, update_base_url, jenkins_tunnel["url"])
+    update_tunnels(session, update_base_url, entries, ttl)
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -378,7 +443,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--interval",
         type=int,
         default=DEFAULT_INTERVAL,
-        help=f"同步间隔秒数（默认 {DEFAULT_INTERVAL}）",
+        help=f"同步间隔秒数（默认 {DEFAULT_INTERVAL}），也是 KV 过期时间",
+    )
+    parser.add_argument(
+        "--ttl",
+        type=int,
+        default=None,
+        help=f"覆盖 KV 过期时间秒数（默认等于 --interval，最小 {KV_MIN_TTL}）",
     )
     parser.add_argument(
         "--once", action="store_true", help="只执行一次，不进入定时循环"
@@ -392,7 +463,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--update-base-url",
         default=UPDATE_API_BASE_URL,
-        help="POST /update-tunnel 接口的 base_url（默认取脚本里的配置）",
+        help="POST /update-tunnels 接口的 base_url（默认取脚本里的配置）",
     )
     parser.add_argument(
         "--dump-html",
@@ -402,6 +473,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.interval <= 0:
         parser.error("--interval 必须大于 0")
+    if args.ttl is not None and args.ttl <= 0:
+        parser.error("--ttl 必须大于 0")
     return args
 
 
@@ -419,10 +492,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger.error("%s", exc)
         return 1
 
+    ttl = effective_ttl(args.interval, args.ttl)
     session = new_session()
     logger.info(
-        "开始同步：间隔 %ss，输出 %s，上报接口 %s",
+        "开始同步：间隔 %ss，KV TTL %ss，输出 %s，上报接口 %s",
         args.interval,
+        ttl,
         args.output,
         args.update_base_url or "(未配置，仅抓取)",
     )
@@ -437,6 +512,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 password,
                 args.output,
                 args.update_base_url,
+                ttl,
                 args.dump_html,
             )
             succeeded = True
