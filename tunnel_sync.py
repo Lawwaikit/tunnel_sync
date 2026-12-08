@@ -7,7 +7,7 @@
   * KV value = 隧道域名，例如 https://tunnel.example.com；
   * 同名隧道若有 http / https 两个变体，主 key 选 https，并额外写
     <NAME>_HTTP / <NAME>_HTTPS，方便按协议精确转发；
-  * 每次上报带 expiration_ttl = 同步间隔（KV 最小 60 秒，不足会按 60 上报并告警）。
+  * --interval 同步频率，不再与过期时间绑定。
 
 单文件、独立运行，只依赖 requests 和 beautifulsoup4；不硬编码账号密码。
 
@@ -19,7 +19,7 @@
 
     python tunnel_sync.py                 # 每 60 秒同步一次
     python tunnel_sync.py --once          # 只跑一轮（调试用）
-    python tunnel_sync.py --interval 300  # 每 5 分钟同步一次，KV TTL 也是 300 秒
+    python tunnel_sync.py --interval 300  # 每 5 分钟同步一次
 
 凭据仅从命令行参数或环境变量读取，命令行优先。
 """
@@ -55,10 +55,7 @@ UPDATE_TUNNELS_PATH = "/update-tunnels"
 # 每轮抓取到的全部隧道写入此文件（默认放在脚本同目录）
 OUTPUT_FILE = Path(__file__).resolve().parent / "tunnels.json"
 
-DEFAULT_INTERVAL = 60  # 同步间隔（秒）
-
-# Cloudflare KV 的 expirationTtl 下限
-KV_MIN_TTL = 60
+DEFAULT_INTERVAL = 60  # 同步间隔（秒），只控制抓取频率
 
 # ---------------------------------------------------------------------------
 
@@ -84,20 +81,6 @@ class SyncError(Exception):
 def normalize_tunnel_name(raw: str) -> str:
     """去首尾空白、把中间空白折叠为下划线、转全大写。"""
     return re.sub(r"\s+", "_", raw.strip()).upper()
-
-
-def effective_ttl(interval: int, ttl_override: Optional[int]) -> int:
-    """上报给 Worker 的 KV 过期时间；KV 不接受小于 60 秒的值。"""
-    ttl = interval if ttl_override is None else ttl_override
-    if ttl < KV_MIN_TTL:
-        logger.warning(
-            "INTERVAL/TTL=%ss 小于 Cloudflare KV 下限 %ss，按 %ss 上报",
-            ttl,
-            KV_MIN_TTL,
-            KV_MIN_TTL,
-        )
-        return KV_MIN_TTL
-    return ttl
 
 
 # ---------------------------------------------------------------------------
@@ -355,7 +338,6 @@ def update_tunnels(
     session: requests.Session,
     update_base_url: str,
     entries: List[Dict[str, str]],
-    ttl: int,
 ) -> None:
     """POST /update-tunnels；base_url 为空时只告警、跳过，方便先跑通抓取。"""
     if not update_base_url.strip():
@@ -365,7 +347,8 @@ def update_tunnels(
         return
 
     endpoint = f"{update_base_url.rstrip('/')}{UPDATE_TUNNELS_PATH}"
-    data = {"tunnels": entries, "expiration_ttl": ttl}
+    # 不传 expiration_ttl：Worker 按 KV 默认策略保存（永不过期）
+    data = {"tunnels": entries}
     headers = {"Content-Type": "application/json"}
     # Worker 配置 UPDATE_TUNNEL_TOKEN secret 后必须带 Bearer；未配置时留空即可。
     token = os.getenv("UPDATE_TUNNEL_TOKEN", "").strip()
@@ -385,10 +368,9 @@ def update_tunnels(
 
     result = response.json()
     logger.info(
-        "上报成功：%d 条隧道 -> %d 个 KV key，TTL=%ss",
+        "上报成功：%d 条隧道 -> %d 个 KV key（KV 默认策略，不设过期时间）",
         len(entries),
         result.get("count", len(entries)),
-        ttl,
     )
 
 
@@ -417,7 +399,6 @@ def run_once(
     password: str,
     output_file: Path,
     update_base_url: str,
-    ttl: int,
     dump_html: Optional[Path] = None,
 ) -> None:
     """执行一轮：登录(如需要) -> 抓全部隧道 -> 写文件 -> 批量上报。"""
@@ -434,7 +415,7 @@ def run_once(
         len(entries),
         ", ".join(f"{e['tunnel_name']}={e['tunnel_url']}" for e in entries),
     )
-    update_tunnels(session, update_base_url, entries, ttl)
+    update_tunnels(session, update_base_url, entries)
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -443,13 +424,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--interval",
         type=int,
         default=DEFAULT_INTERVAL,
-        help=f"同步间隔秒数（默认 {DEFAULT_INTERVAL}），也是 KV 过期时间",
-    )
-    parser.add_argument(
-        "--ttl",
-        type=int,
-        default=None,
-        help=f"覆盖 KV 过期时间秒数（默认等于 --interval，最小 {KV_MIN_TTL}）",
+        help=f"同步间隔秒数（默认 {DEFAULT_INTERVAL}）；只控制抓取频率，KV 不设过期时间",
     )
     parser.add_argument(
         "--once", action="store_true", help="只执行一次，不进入定时循环"
@@ -473,8 +448,6 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.interval <= 0:
         parser.error("--interval 必须大于 0")
-    if args.ttl is not None and args.ttl <= 0:
-        parser.error("--ttl 必须大于 0")
     return args
 
 
@@ -492,12 +465,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger.error("%s", exc)
         return 1
 
-    ttl = effective_ttl(args.interval, args.ttl)
     session = new_session()
     logger.info(
-        "开始同步：间隔 %ss，KV TTL %ss，输出 %s，上报接口 %s",
+        "开始同步：间隔 %ss（仅控制同步频率，KV 不设过期时间），输出 %s，上报接口 %s",
         args.interval,
-        ttl,
         args.output,
         args.update_base_url or "(未配置，仅抓取)",
     )
@@ -512,7 +483,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 password,
                 args.output,
                 args.update_base_url,
-                ttl,
                 args.dump_html,
             )
             succeeded = True
